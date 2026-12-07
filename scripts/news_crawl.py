@@ -45,6 +45,7 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from api._shared.keys import resolve_api_key  # noqa: E402
+from press_names import press_from_soup, press_from_url, resolve_press_name  # noqa: E402
 
 # ============================================================
 # 설정 (SH_datanew_crawling/backend/config.py 이식)
@@ -143,15 +144,6 @@ STOPWORDS = {
 }
 NUMERIC_PATTERN = re.compile(r"\d+[\.,]?\d*\s*(%|억|만|건|명|원|개|배|회|%p|bp)")
 
-PRESS_CODE_MAP = {
-    "001": "연합뉴스", "002": "연합뉴스", "003": "뉴시스", "005": "국민일보",
-    "009": "매일경제", "011": "서울경제", "018": "이데일리", "020": "동아일보",
-    "021": "경향신문", "022": "세계일보", "023": "중앙일보", "025": "한국일보",
-    "028": "한겨레", "030": "전자신문", "031": "머니투데이", "032": "매일경제",
-    "033": "한국경제", "037": "파이낸셜뉴스", "081": "서울신문", "421": "문화일보",
-}
-
-
 def _strip_html_tags(text: str) -> str:
     if not text:
         return ""
@@ -220,7 +212,7 @@ def fetch_query_api(query: str, date_from: str, date_to: str, naver_id: str, nav
                     {
                         "title": title,
                         "url": url,
-                        "source": it.get("source") or "",
+                        "source": press_from_url(url) or it.get("source") or "",
                         "date_raw": d.strftime("%Y.%m.%d"),
                         "date": d.strftime("%Y.%m.%d"),
                         "snippet": snippet,
@@ -328,7 +320,12 @@ def cluster_articles(articles: list) -> list:
 # ============================================================
 # 3) 충실도 스코어링 (scorer.py 이식, 이미지/byline 등 미사용 필드 제외)
 # ============================================================
-HEADERS = {"User-Agent": USER_AGENT}
+HEADERS = {
+    "User-Agent": USER_AGENT,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "ko-KR,ko;q=0.9",
+    "Referer": "https://news.naver.com/",
+}
 
 
 def get_source_tier(source: str) -> tuple:
@@ -337,27 +334,6 @@ def get_source_tier(source: str) -> tuple:
             if source in sources:
                 return tier, TIER_SCORES[tier]
     return "unknown", DEFAULT_TIER_SCORE
-
-
-def _press_code_from_url(url: str) -> str:
-    if not url:
-        return ""
-    m = re.search(r"/article/(\d{3})/", url) or re.search(r"/(\d{3})/", url)
-    return m.group(1) if m else ""
-
-
-def _press_name_from_soup(soup, url: str) -> str:
-    og = soup.select_one('meta[property="og:site_name"]')
-    if og and og.get("content"):
-        return og.get("content", "").strip()
-    for sel in ['meta[name="source"]', ".media_end_head_top_logo img[alt]", ".article_info .press"]:
-        el = soup.select_one(sel)
-        if el:
-            name = (el.get("content") or el.get("alt") or el.get_text(strip=True) or "").strip()
-            if name:
-                return name
-    code = _press_code_from_url(url)
-    return PRESS_CODE_MAP.get(code, "")
 
 
 def fetch_article_page(url: str) -> tuple:
@@ -405,7 +381,7 @@ def fetch_article_page(url: str) -> tuple:
                     break
 
         body = re.sub(r"\n{3,}", "\n\n", body).strip()
-        source = _press_name_from_soup(soup, url)
+        source = press_from_soup(soup, url)
         return body, source
     except Exception:
         return "", ""
@@ -413,29 +389,42 @@ def fetch_article_page(url: str) -> tuple:
 
 def score_article(article: dict) -> dict:
     url = article.get("url", "")
-    body, source = fetch_article_page(url)
-    article["body"] = body
-    if source:
-        article["source"] = source
+    existing_source = article.get("source", "") or ""
+    prefetched = press_from_url(url)
+
+    body, page_source = fetch_article_page(url)
+    article["source"] = resolve_press_name(
+        url,
+        page_source=page_source,
+        existing=existing_source or prefetched,
+    )
+
+    snippet = (article.get("snippet") or "").strip()
+    if len(body) < 200 and snippet:
+        article["body"] = snippet if not body else f"{body}\n\n{snippet}"
+    else:
+        article["body"] = body
+
+    score_text = article["body"] or snippet
 
     tier, tier_score = get_source_tier(article.get("source", ""))
 
     s_tier = tier_score
 
-    length = len(body)
+    length = len(score_text)
     s_length = 0
     for min_len, pts in SCORE_BODY_LENGTH_THRESHOLDS:
         if length >= min_len:
             s_length = pts
             break
 
-    kw_hits = sum(1 for kw in MAIN_KEYWORDS if kw in body)
+    kw_hits = sum(1 for kw in MAIN_KEYWORDS if kw in score_text)
     s_keyword = min(kw_hits * SCORE_KEYWORD_PER_HIT, SCORE_KEYWORD_MAX)
     if tier == "tier3":
-        regional_hits = sum(1 for kw in REGIONAL_BONUS_KEYWORDS if kw in body)
+        regional_hits = sum(1 for kw in REGIONAL_BONUS_KEYWORDS if kw in score_text)
         s_keyword = min(s_keyword + regional_hits * SCORE_REGIONAL_BONUS_PER_KW, SCORE_KEYWORD_MAX)
 
-    s_numeric = SCORE_NUMERIC_BONUS if NUMERIC_PATTERN.search(body) else 0
+    s_numeric = SCORE_NUMERIC_BONUS if NUMERIC_PATTERN.search(score_text) else 0
     s_link = SCORE_NAVER_DIRECT if "n.news.naver.com" in url else SCORE_EXTERNAL_LINK
 
     total = s_tier + s_length + s_keyword + s_numeric + s_link

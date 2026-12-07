@@ -15,6 +15,15 @@ on:
   schedule:
     - cron: '0 22 * * *'
   workflow_dispatch:
+    inputs:
+      date_from:
+        description: '수집 시작일 (YYYY-MM-DD, 비우면 설정/자동)'
+        required: false
+        default: ''
+      date_to:
+        description: '수집 종료일 (YYYY-MM-DD)'
+        required: false
+        default: ''
 
 jobs:
   crawl-and-save:
@@ -38,8 +47,14 @@ jobs:
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
           API_KEY_ENCRYPTION_SECRET: ${{ secrets.API_KEY_ENCRYPTION_SECRET }}
         run: |
+          ARGS=""
+          DATE_FROM="${{ github.event.inputs.date_from }}"
+          DATE_TO="${{ github.event.inputs.date_to }}"
+          if [ -n "$DATE_FROM" ] && [ -n "$DATE_TO" ]; then
+            ARGS="$ARGS --date-from $DATE_FROM --date-to $DATE_TO"
+          fi
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            python scripts/news_crawl.py --force
+            python scripts/news_crawl.py --force $ARGS
           else
-            python scripts/news_crawl.py
+            python scripts/news_crawl.py $ARGS
           fi
